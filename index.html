@@ -152,7 +152,12 @@
             <option value="Gen-DM">Gen-DM</option><option value="Blendera">Blendera</option>
         </select>
 <label>โปรตีนเป้าหมาย (g/day)</label>
-<input type="number" id="rProtein" placeholder="ระบุโปรตีนเป้าหมาย" oninput="calculate()">
+<div style="display:flex;gap:10px;align-items:flex-start;">
+    <input type="number" id="rProtein" placeholder="ระบุโปรตีนเป้าหมาย" oninput="calculate()" style="flex:1;min-width:0;width:auto;">
+    <label id="rAdjustWrap" class="hidden" for="rAdjust" style="display:flex;align-items:center;gap:6px;height:46px;margin:0;white-space:nowrap;cursor:pointer;">
+        <input type="checkbox" id="rAdjust" onchange="calculate()" style="width:auto;margin:0;padding:0;">ปรับสูตร
+    </label>
+</div>
 <label>โปรตีนที่ต้องการเพิ่ม (g/day)</label>
 <input type="number" id="rProteinAdd" placeholder="ระบุโปรตีนที่ต้องการเพิ่ม" oninput="calculate()">
     </div>
@@ -160,6 +165,7 @@
     <div class="card">
         <table class="calc-table"><tbody id="tbody"></tbody></table>
         <div id="waterInfo" class="water-box">กรุณากดปุ่มอัปเดตสูตร...</div>
+        <div id="rAdjustBox"></div>
         <button class="btn-main" onclick="addRecord()">✨ บันทึกมื้อนี้</button>
         <!-- ปุ่มพิมพ์ใบสั่ง (เพิ่มใหม่) -->
         <button class="btn-print" onclick="openPrint('recipe')">🖨️ พิมพ์ใบสั่ง</button>
@@ -258,6 +264,7 @@
 
 <script>
 const SCRIPT_URL = "https://script.google.com/macros/s/AKfycbx4ihjFPhEF3KuK_XUwOmUC401D_4FfLooPSL9v386xIoflnW9aSrRCiiVWUgW79Bjd/exec";
+
 
 let db          = JSON.parse(localStorage.getItem('bd_final_db'))    || {};
 let logs        = JSON.parse(localStorage.getItem('bd_final_logs'))   || [];
@@ -452,6 +459,133 @@ function _supplementCardHTML(radioName, idPrefix, got, add, target, meals) {
 }
 
 // ══════════════════════════════════════
+//  ปรับสูตรให้ได้โปรตีนตามเป้า (เพิ่มใหม่ทั้งบล็อก)
+//  ทำงานเมื่อ: มีเป้าโปรตีน + วิธี "เพิ่มวัตถุดิบ" + ชีตมีตารางต่อ 100 g ครบ + ผู้ใช้ติ๊ก "ปรับสูตร"
+//  ปรับ: กลุ่มโปรตีน (อกไก่/ไข่/ไข่ขาว) → ชดเชยพลังงานด้วยมอลโตเดกซ์ทรินและน้ำมัน
+//  คงที่: ผัก น้ำตาล ฯลฯ (ไม่เพิ่ม; ลดตามสัดส่วนเฉพาะเมื่อเป้าพลังงานต่ำกว่าสูตรฐาน)
+// ══════════════════════════════════════
+let _rAdjustResult = null;                       // ผลปรับล่าสุด (null = ไม่ได้ใช้โหมดนี้)
+const ADJ_STEP = { poolG: 5, poolEgg: 1, oil: 1, malto: 1 };   // ขั้นการปัดปริมาณ
+const ADJ_SOLIDS_MARGIN = 0.10;                  // เตือนเมื่อวัตถุดิบรวม ÷ ปริมาตร สูงกว่าสูตรฐานเกินค่านี้ (10 จุด%)
+const ADJ_TOL_PROTEIN = 1.0, ADJ_TOL_ENERGY = 0.02;
+
+function _adjustCheck(name, method, target) {
+    if (!db[name] || method !== "เพิ่มวัตถุดิบ" || !(target > 0)) return false;
+    const list = db[name].list;
+    if (!list || !list.length || !list.every(i => i.nut)) return false;
+    const roles = list.map(i => i.nut.role);
+    return roles.filter(r => r === 'ปรับ').length === 2 && roles.some(r => r === 'โปรตีน');
+}
+
+function adjustRecipe(list, T, E) {
+    const gOf  = it => it.unit === 'ฟอง' ? (it.nut.gPerUnit || 0) : 1;
+    const sum  = (arr, key) => arr.reduce((s, a, k) => s + a * gOf(list[k]) * list[k].nut[key] / 100, 0);
+    const base = list.map(i => i.base);
+    const Eb = sum(base, 'kcal'), Fb = sum(base, 'f');
+    if (Eb <= 0) return { error: 'สูตรฐานไม่มีข้อมูลพลังงาน' };
+    const phi  = 9 * Fb / Eb;                                  // สัดส่วนพลังงานจากไขมันของสูตรฐาน
+    const kfix = Math.min(1, E / 1000);   // ฐานของสูตรคือ 1000 kcal (ตามที่แอปใช้ base × vol/1000 × conc)
+    const isPool = list.map(i => i.nut.role === 'โปรตีน');
+    const adjIdx = list.map((i, k) => i.nut.role === 'ปรับ' ? k : -1).filter(k => k >= 0);
+    const oilK   = adjIdx.reduce((a, b) => list[a].nut.f >= list[b].nut.f ? a : b);   // ไขมันสูงสุด = น้ำมัน
+    const maltoK = adjIdx.find(k => k !== oilK);
+    const fixed = list.map((i, k) => i.nut.role === 'คงที่' ? Math.round(base[k] * kfix) : 0);
+    const Pfix  = sum(fixed, 'p');
+    const poolBase = base.map((a, k) => isPool[k] ? a : 0);
+    const Ppool = sum(poolBase, 'p');
+    if (Ppool <= 0) return { error: 'สูตรฐานไม่มีวัตถุดิบกลุ่มโปรตีน' };
+    // โปรตีนรวม (เส้นตรง) เมื่อกลุ่มโปรตีนมีปริมาณ pa (รวมโปรตีนจากวัตถุดิบ "ปรับ" เช่น ข้าวต้ม ที่เติมชดเชยพลังงานด้วย)
+    const evalPool = pa => {
+        const nonU = fixed.map((a, k) => a + pa[k]);
+        const oilU = Math.max(0, (phi * E / 9 - sum(nonU, 'f')) / (list[oilK].nut.f / 100));
+        const maltoU = Math.max(0, (E - sum(nonU, 'kcal') - oilU * list[oilK].nut.kcal / 100) / (list[maltoK].nut.kcal / 100));
+        const u = nonU.slice(); u[oilK] = oilU; u[maltoK] = maltoU;
+        return sum(u, 'p');
+    };
+    const P0 = evalPool(poolBase.map(() => 0)), P1 = evalPool(poolBase);
+    if (T < P0 - 1e-9) return { error: `เป้าโปรตีนต่ำกว่าโปรตีนจากส่วนคงที่ (${P0.toFixed(1)} g) ปรับไม่ได้` };
+    const f = (P1 - P0) > 1e-9 ? (T - P0) / (P1 - P0) : 0;
+    // ไข่ปัดเป็นฟองเต็ม แล้วใช้วัตถุดิบกลุ่มโปรตีนที่เป็นกรัม (อกไก่) ปรับชดเชยให้โปรตีนใกล้เป้า
+    const isEgg  = list.map((i, k) => isPool[k] && i.unit === 'ฟอง');
+    const isGram = list.map((i, k) => isPool[k] && i.unit !== 'ฟอง');
+    const eggAmt = poolBase.map((a, k) => isEgg[k] ? Math.max(0, Math.round(a * f / ADJ_STEP.poolEgg) * ADJ_STEP.poolEgg) : 0);
+    let pool = eggAmt;
+    if (isGram.some(Boolean)) {
+        const gramBase = poolBase.map((a, k) => isGram[k] ? a : 0);
+        const Pg0 = evalPool(eggAmt), Pg1 = evalPool(eggAmt.map((a, k) => a + gramBase[k]));
+        const gg = (Pg1 - Pg0) > 1e-9 ? Math.max(0, (T - Pg0) / (Pg1 - Pg0)) : 0;
+        pool = poolBase.map((a, k) => isGram[k] ? Math.round(a * gg / ADJ_STEP.poolG) * ADJ_STEP.poolG : eggAmt[k]);
+    }
+    const non = fixed.map((a, k) => a + pool[k]);
+    const Enon = sum(non, 'kcal'), Fnon = sum(non, 'f');
+    const oilRaw = Math.max(0, (phi * E / 9 - Fnon) / (list[oilK].nut.f / 100));
+    const oil = Math.round(oilRaw / ADJ_STEP.oil) * ADJ_STEP.oil;
+    const maltoRaw = (E - Enon - oil * list[oilK].nut.kcal / 100) / (list[maltoK].nut.kcal / 100);
+    const malto = Math.max(0, Math.round(maltoRaw / ADJ_STEP.malto) * ADJ_STEP.malto);
+    const amts = non.slice(); amts[oilK] = oil; amts[maltoK] = malto;
+    const tot = {}; ['p','c','f','kcal','ph','k','na'].forEach(key => tot[key] = sum(amts, key));
+    const sh = t => { const d = 4*t.c + 4*t.p + 9*t.f; return d > 0 ? [4*t.c/d, 4*t.p/d, 9*t.f/d] : [0,0,0]; };
+    const baseTot = {}; ['p','c','f','kcal'].forEach(key => baseTot[key] = sum(base, key));
+    const solids = amts.reduce((s, a, k) => s + a * gOf(list[k]), 0);
+    const warns = [];
+    if (Math.abs(tot.p - T) > ADJ_TOL_PROTEIN) warns.push(`โปรตีนต่างจากเป้า ${(tot.p - T) >= 0 ? '+' : ''}${(tot.p - T).toFixed(1)} g (จากการปัดปริมาณ)`);
+    if (Math.abs(tot.kcal / E - 1) > ADJ_TOL_ENERGY) warns.push(`พลังงานต่างจากเป้า ${((tot.kcal / E - 1) * 100).toFixed(1)}%`);
+    if (maltoRaw < 0) warns.push('พลังงานจากโปรตีนและส่วนคงที่เกินเป้า: มอลโตเดกซ์ทรินตั้งเป็น 0');
+    if (oilRaw === 0 && phi * E / 9 - Fnon < 0) warns.push('ไขมันจากโปรตีนเกินสัดส่วนที่กำหนด: น้ำมันตั้งเป็น 0');
+    const baseSolidsRatio = base.reduce((s, a, k) => s + a * gOf(list[k]), 0) / 1000;   // วัตถุดิบรวมของสูตรฐานต่อ 1000 ml
+    return { amts, totals: tot, shares: sh(tot), baseShares: sh(baseTot), f, solids, baseSolidsRatio, warns };
+}
+
+function _applyRecipeAdjust(name, vol, conc, method, target) {
+    const wrap = document.getElementById('rAdjustWrap');
+    const box  = document.getElementById('rAdjustBox');
+    const chk  = document.getElementById('rAdjust');
+    const add  = document.getElementById('rProteinAdd');
+    _rAdjustResult = null;
+    const ok = _adjustCheck(name, method, target);
+    wrap.classList.toggle('hidden', !ok);
+    if (!ok && chk.checked) chk.checked = false;
+    const on = ok && chk.checked;
+    add.disabled = on; add.style.opacity = on ? '0.5' : '';
+    box.innerHTML = '';
+    if (!on) return;
+    const list = db[name].list;
+    const res = adjustRecipe(list, target, vol * conc);
+    if (res.error) {
+        box.innerHTML = `<div class="err-box" style="margin-top:12px;">⚠️ ${res.error} (แสดงสูตรปกติ)</div>`;
+        return;
+    }
+    _rAdjustResult = { name, list, amts: res.amts, solids: res.solids, res };
+    // ตารางปริมาณ
+    let html = '';
+    list.forEach((it, k) => {
+        const normal = it.base * (vol / 1000) * conc;
+        const tag = Math.abs(res.amts[k] - normal) > 0.05 ? '<span style="color:#e67e22;font-weight:bold;">*</span>' : '';
+        html += `<tr><td>${it.name}${tag}</td><td>${res.amts[k].toLocaleString(undefined,{minimumFractionDigits:1})} ${it.unit}</td></tr>`;
+    });
+    document.getElementById('tbody').innerHTML = html;
+    document.getElementById('waterInfo').innerText = `💧 เติมน้ำจนครบ ${vol} ml (น้ำ ~ ${Math.max(0, vol - res.solids).toFixed(0)} ml)`;
+    // ปิดการ์ดโปรตีนปกติ (สูตรถูกปรับแล้ว) และกันการนับผงเสริมซ้ำ
+    const pb = document.getElementById('recipeProteinBox'); if (pb) pb.innerHTML = '';
+    _lastRecipeProteinInfo = { got: res.totals.p, target, add: 0, supplement: 0 };
+    // กล่องสรุป
+    const t = res.totals, sh = res.shares, bs = res.baseShares, pc = x => Math.round(x * 100);
+    const warns = res.warns.slice();
+    if (vol > 0 && res.solids / vol > res.baseSolidsRatio + ADJ_SOLIDS_MARGIN) warns.push(`วัตถุดิบรวม ${Math.round(res.solids / vol * 100)}% ของปริมาตร สูงกว่าสูตรฐาน (${Math.round(res.baseSolidsRatio * 100)}%) เกิน ${Math.round(ADJ_SOLIDS_MARGIN * 100)} จุด อาจข้นหนืด พิจารณาผงเสริมโปรตีน`);
+    const row = (a, b) => `<div style="display:flex;justify-content:space-between;padding:3px 0;"><span>${a}</span><b>${b}</b></div>`;
+    box.innerHTML = `<div style="margin-top:12px;background:#f8f7ff;border:2px solid #d9d4ff;border-radius:16px;padding:14px 16px;font-size:0.86rem;">
+        <div style="font-family:'Prompt';font-weight:600;color:#6c5ce7;margin-bottom:8px;">⚙️ ปรับสูตรให้ได้โปรตีนตามเป้า ${target} g/วัน</div>
+        ${row('โปรตีน', t.p.toFixed(1) + ' g')}
+        ${row('พลังงาน', Math.round(t.kcal) + ' kcal')}
+        ${row('C : P : F (% พลังงาน)', pc(sh[0]) + ' : ' + pc(sh[1]) + ' : ' + pc(sh[2]))}
+        <div style="font-size:0.74rem;color:#b2bec3;text-align:right;">สูตรฐาน ${pc(bs[0])} : ${pc(bs[1])} : ${pc(bs[2])}</div>
+        ${row('ฟอสฟอรัส / โพแทสเซียม / โซเดียม', Math.round(t.ph) + ' / ' + Math.round(t.k) + ' / ' + Math.round(t.na) + ' mg')}
+        ${warns.map(w => `<div style="color:#c0392b;font-size:0.8rem;margin-top:6px;">⚠️ ${w}</div>`).join('')}
+        <div style="font-size:0.72rem;color:#b2bec3;margin-top:8px;">ค่าประมาณจากตารางสารอาหารต่อ 100 g</div>
+    </div>`;
+}
+
+// ══════════════════════════════════════
 //  PAGE 1 — RECIPE (เดิม ไม่เปลี่ยน)
 // ══════════════════════════════════════
 function renderMenu() {
@@ -522,6 +656,7 @@ function calculate() {
     }
 
     renderRecipeProtein(gotProtein, targetProtein, addProtein);
+    _applyRecipeAdjust(name, vol, conc, method, targetProtein);   // ← เพิ่มใหม่: โหมดปรับสูตร (ทำงานเมื่อติ๊ก "ปรับสูตร" เท่านั้น)
     // ────────────────────────────────────────────────────────
 }   // ← ปิด calculate()
 
@@ -601,6 +736,10 @@ function addRecord() {
 // ใช้สูตรเดียวกับ calculate()/openPrint() เพื่อให้ตัวเลขตรงกับที่แสดงในหน้าจอ
 function _logPowderUsageForRecipe(name, vol, conc) {
     if (!db[name]) return;
+    if (_rAdjustResult && _rAdjustResult.name === name) {   // ← เพิ่มใหม่: โหมดปรับสูตร ใช้ปริมาณที่ปรับแล้ว
+        _sendPowderUsage('recipe', name, _rAdjustResult.list.map((it, k) => ({ name: it.name, amount: +_rAdjustResult.amts[k].toFixed(1), unit: it.unit })));
+        return;
+    }
     const method = document.getElementById('userMethod').value;
     const brand  = document.getElementById('brand').value;
     let items = [];
@@ -978,6 +1117,13 @@ data = { ...data, recipe: name, method, vol, kcal: (vol*conc).toFixed(0),
          totalProtein: gotPro.toFixed(1),
          targetPro: targetPro2
        };
+        if (_rAdjustResult && _rAdjustResult.name === name) {   // ← เพิ่มใหม่: โหมดปรับสูตร ใช้ปริมาณที่ปรับแล้ว
+            const ar = _rAdjustResult;
+            data.rows = ar.list.map((it, k) => ({ name: it.name, amount: ar.amts[k].toFixed(1), unit: it.unit }));
+            data.water = Math.max(0, vol - ar.solids).toFixed(0);
+            data.totalProtein = ar.res.totals.p.toFixed(1);
+            data.method = method + " (ปรับสูตรให้ได้โปรตีนตามเป้า)";
+        }
 
     } else {
         // med page
