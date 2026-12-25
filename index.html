@@ -1050,6 +1050,14 @@ function addMedRecord() {
     const totalVol    = parseFloat(document.getElementById('mVol').value) || 0;
     const meals       = parseInt(document.getElementById('mMeals').value) || 1;
     const totalKcal   = totalVol * medConc;
+
+    // ค่าบนหน้าจอต้องตรงกับผลคำนวณล่าสุด
+    if (!_lastMedResult || _lastMedResult.brand !== brand.name ||
+        _lastMedResult.totalMl !== totalVol || _lastMedResult.totalKcal !== totalKcal) {
+        alert("ค่ามีการเปลี่ยนแปลง กรุณากดคำนวณใหม่ก่อนบันทึก");
+        return;
+    }
+
     const totalPro    = (brand.proteinPer1000 || 0) * (totalKcal / 1000);
     const mlPerMeal   = totalVol / meals;
     const kcalPerMeal = totalKcal / meals;
@@ -1066,6 +1074,17 @@ function addMedRecord() {
     });
     localStorage.setItem('bd_med_logs', JSON.stringify(medLogs));
     renderMedLogs();
+
+    // ส่งเวลาและการใช้ผงเข้า Sheet
+    _endTiming('med', brand.name);
+    _startTiming('med', brand.name);
+    if (_lastMedResult.type === 'POWDER' && _lastMedResult.powderG) {
+        _sendPowderUsage('med', brand.name, [
+            { name: brand.name, amount: +_lastMedResult.powderG.toFixed(1), unit: 'กรัม' }
+        ]);
+    }
+    _logChosenBooster('med', brand.name, 'medBoosterChoice', _lastMedResult.supplement);
+
     alert("บันทึกแล้ว ✅");
 }
 
